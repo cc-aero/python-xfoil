@@ -8,7 +8,7 @@ This script demonstrates the usage of the pythonxfoil module to:
       5. Run an XFOIL analysis and print the resulting aerodynamic coefficients.
 
 Usage:
-    python example_naca2412.py
+    python example.py
 
 Prerequisites:
     - pythonxfoil must be installed or accessible in your Python environment.
@@ -21,9 +21,8 @@ from pythonxfoil import Utils
 
 
 
-airfoil_file = open("example-airfoils/naca2412.dat")
-airfoil_file = airfoil_file.read()
-coords = Utils.parse_coords(airfoil_file)
+with open("example-airfoils/naca2412.dat") as airfoil_file:
+    coords = Utils.parse_coords(airfoil_file.read())
 
 airfoil = Airfoil(name="airfoil",coords=coords)
 
