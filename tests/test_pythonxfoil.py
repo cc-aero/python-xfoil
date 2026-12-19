@@ -383,6 +383,8 @@ def _have_xfoil():
         find_xfoil()
         return True
     except XfoilNotFoundError:
+        if os.environ.get("REQUIRE_XFOIL"):
+            raise  # CI sets this so integration tests can't be skipped silently
         return False
 
 
