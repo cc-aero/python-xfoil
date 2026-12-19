@@ -1,295 +1,392 @@
+"""
+PythonXfoil: a thin Python interface for running XFOIL analyses.
+
+Author: @cc-aero
+"""
+
+import concurrent.futures
 import math
 import os
+import shutil
 import subprocess
 import tempfile
-import concurrent.futures
+
+__all__ = [
+    "Airfoil",
+    "Utils",
+    "XfoilError",
+    "XfoilNotFoundError",
+    "XfoilTimeoutError",
+    "find_xfoil",
+]
+
+# Environment variable that may hold the path to the XFOIL executable.
+XFOIL_ENV_VAR = "XFOIL_EXECUTABLE"
+
+# Default wall-clock limit (seconds) for a single XFOIL process.
+DEFAULT_TIMEOUT = 60.0
+
+# Panel count used for repanelling (PPAR N).
+DEFAULT_PANELS = 200
+
+# File names used inside the per-run temporary directory. XFOIL truncates
+# long paths, so XFOIL is run with the temp directory as its working
+# directory and only ever sees these short relative names.
+_AIRFOIL_FILE = "airfoil.dat"
+_POLAR_FILE = "polar.txt"
+
+
+class XfoilError(RuntimeError):
+    """Raised when XFOIL fails to run or produces no usable output."""
+
+    def __init__(self, message, output=None):
+        if output:
+            tail = "\n".join(output.strip().splitlines()[-20:])
+            message = f"{message}\n--- last lines of XFOIL output ---\n{tail}"
+        super().__init__(message)
+        self.output = output
+
+
+class XfoilNotFoundError(XfoilError, FileNotFoundError):
+    """Raised when the XFOIL executable cannot be located."""
+
+
+class XfoilTimeoutError(XfoilError, TimeoutError):
+    """Raised when XFOIL does not finish within the allowed time."""
+
+
+def find_xfoil(executable=None):
+    """
+    Locate the XFOIL executable.
+
+    Search order:
+      1. ``executable`` if given (a path, or a command name on PATH).
+      2. The ``XFOIL_EXECUTABLE`` environment variable.
+      3. ``xfoil`` / ``xfoil.exe`` on PATH.
+      4. ``xfoil`` / ``xfoil.exe`` in the current working directory.
+
+    :return: Absolute path to the executable.
+    :raises XfoilNotFoundError: if no executable can be found.
+    """
+    candidates = []
+    if executable:
+        candidates.append(str(executable))
+    elif os.environ.get(XFOIL_ENV_VAR):
+        candidates.append(os.environ[XFOIL_ENV_VAR])
+    else:
+        names = ["xfoil.exe", "xfoil"] if os.name == "nt" else ["xfoil"]
+        candidates.extend(names)
+        candidates.extend(os.path.join(os.getcwd(), n) for n in names)
+
+    for candidate in candidates:
+        found = shutil.which(candidate)
+        if found:
+            return os.path.abspath(found)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return os.path.abspath(candidate)
+
+    raise XfoilNotFoundError(
+        "Could not find the XFOIL executable (tried: "
+        + ", ".join(candidates)
+        + "). Install XFOIL and put it on your PATH, set the "
+        f"{XFOIL_ENV_VAR} environment variable, or pass executable=..."
+    )
+
+
+def _alpha_sequence(alpha_start, alpha_end, alpha_step):
+    """Build the list of angles of attack for a sweep, inclusive of both ends."""
+    if alpha_step == 0:
+        raise ValueError("alpha_step must be non-zero.")
+    step = abs(alpha_step)
+    span = abs(alpha_end - alpha_start)
+    # Round to absorb floating point error (e.g. 4 / 0.1 = 39.9999...).
+    num_steps = int(math.floor(span / step + 1e-9)) + 1
+    sign = 1 if alpha_end >= alpha_start else -1
+    return [round(alpha_start + sign * i * step, 10) for i in range(num_steps)]
+
+
+def _build_script(Re, M, alpha, iters, panels=DEFAULT_PANELS):
+    """
+    Build the XFOIL command script for one analysis.
+
+    Every prompt XFOIL raises is answered explicitly so the script never
+    runs out of sync with XFOIL's menus.
+    """
+    cmds = [
+        # Disable graphics so XFOIL runs without a display.
+        "PLOP", "G F", "",
+        # Load geometry; the file's first line carries the name, so XFOIL
+        # does not prompt for one.
+        f"LOAD {_AIRFOIL_FILE}",
+        # Repanel.
+        "PPAR", f"N {int(panels)}", "", "",
+        # Operating point.
+        "OPER",
+        f"VISC {Re:g}",
+        f"MACH {M:.4f}",
+        f"ITER {int(iters)}",
+        # Accumulate converged points straight into the polar file, so
+        # points already solved are kept even if XFOIL dies later on.
+        "PACC", _POLAR_FILE, "",
+    ]
+
+    if len(alpha) == 1:
+        cmds.append(f"ALFA {alpha[0]:g}")
+    else:
+        step = alpha[1] - alpha[0]
+        cmds.append(f"ASEQ {alpha[0]:g} {alpha[-1]:g} {step:g}")
+
+    cmds += [
+        "PACC",   # stop accumulating (closes the polar file)
+        "",       # leave OPER
+        "QUIT",
+    ]
+    return "\n".join(cmds) + "\n"
+
+
+def _parse_polar(text):
+    """
+    Parse an XFOIL polar file.
+
+    Columns are located by their header names, so files with extra columns
+    (e.g. Top_Itr / Bot_Itr in some XFOIL builds) are handled.
+
+    :return: dict with lists for "alpha", "Cl", "Cd", "Cm".
+    """
+    results = {"alpha": [], "Cl": [], "Cd": [], "Cm": []}
+    wanted = {"alpha": "alpha", "CL": "Cl", "CD": "Cd", "CM": "Cm"}
+    columns = None
+
+    for line in text.splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        if columns is None:
+            if tokens[0] == "alpha" and "CL" in tokens:
+                columns = {wanted[t]: i for i, t in enumerate(tokens) if t in wanted}
+            continue
+        if set(tokens[0]) <= set("-"):
+            continue  # the ------ separator row
+        try:
+            values = [float(t) for t in tokens]
+        except ValueError:
+            continue
+        if max(columns.values()) >= len(values):
+            continue
+        for key, idx in columns.items():
+            results[key].append(values[idx])
+
+    return results
+
+
+def _run_xfoil(name, coords, Re, M, alpha, iters, executable=None, timeout=DEFAULT_TIMEOUT):
+    """
+    Run one XFOIL process in an isolated temporary directory and return
+    the parsed polar. Safe to call concurrently from multiple threads.
+    """
+    exe = find_xfoil(executable)
+    script = _build_script(Re, M, alpha, iters)
+
+    with tempfile.TemporaryDirectory(prefix="pythonxfoil_") as tmpdir:
+        with open(os.path.join(tmpdir, _AIRFOIL_FILE), "w") as f:
+            f.write(f"{name}\n")
+            for x, y in coords:
+                f.write(f"{x:.6f} {y:.6f}\n")
+
+        try:
+            proc = subprocess.run(
+                [exe],
+                input=script,
+                cwd=tmpdir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as e:
+            out = e.output
+            if isinstance(out, bytes):
+                out = out.decode("utf-8", errors="replace")
+            raise XfoilTimeoutError(
+                f"XFOIL did not finish within {timeout} s (Re={Re:g}, M={M:g}).", out
+            ) from None
+        except OSError as e:
+            raise XfoilError(f"Could not start XFOIL ({exe}): {e}") from e
+
+        polar_path = os.path.join(tmpdir, _POLAR_FILE)
+        if not os.path.exists(polar_path):
+            raise XfoilError(
+                f"XFOIL exited with code {proc.returncode} without writing a polar."
+                f"{_fpe_hint(proc.returncode)}",
+                proc.stdout,
+            )
+        with open(polar_path) as f:
+            results = _parse_polar(f.read())
+
+    if proc.returncode != 0 and not results["alpha"]:
+        raise XfoilError(f"XFOIL exited with code {proc.returncode}.{_fpe_hint(proc.returncode)}",
+                         proc.stdout)
+    return results
+
+
+def _fpe_hint(returncode):
+    """Explain the floating point crash seen with some packaged XFOIL builds."""
+    if returncode in (-8, 136):  # SIGFPE
+        return (" XFOIL crashed with a floating point exception. Some packaged builds "
+                "(e.g. Debian/Ubuntu 'apt install xfoil') are compiled to abort on these; "
+                "see the README's Troubleshooting section.")
+    return ""
+
 
 class Airfoil:
     """
-    Author: @cc-aero
     Represents a 2D airfoil for analysis.
 
-    Users can define an airfoil by providing a custom set of (x, y) coordinates.
-
     Example usage:
-        # Create airfoil by coords
-        coords =  [(1.0, 0.0013), (0.95, 0.0114), ..., (1.0, -0.0013)]
-        af1 = Airfoil(name="NACA2412", coords = coords)
-        af1.set_analysis_params(Re=1e6, alpha_start=0, alpha_end=10, alpha_step=2)
-        print(af1.run_analysis())
+        coords = [(1.0, 0.0013), (0.95, 0.0114), ..., (1.0, -0.0013)]
+        af = Airfoil(name="NACA2412", coords=coords)
+        af.set_analysis_params(Re=1e6, alpha_start=0, alpha_end=10, alpha_step=2)
+        print(af.run_analysis())
     """
-    def __init__(self, name: str = None, coords: list = None):
-        """
-        Initialize the Airfoil object.
 
-        :param name: String identifying out airfoil (e.g., "c150 airfoil").
-                       Used to identify the airfoil in Xfoil. Irrelevant for now.
+    def __init__(self, name: str = None, coords: list = None, executable: str = None,
+                 timeout: float = DEFAULT_TIMEOUT):
+        """
+        :param name: Name written into the airfoil file given to XFOIL.
         :param coords: A list of (x, y) tuples defining the airfoil geometry.
-
-
-        //!TODO: Parse a NACA string and generate coordinates
+        :param executable: Optional path to the XFOIL executable. If omitted,
+                           ``XFOIL_EXECUTABLE`` and then PATH are searched.
+        :param timeout: Maximum time in seconds for each XFOIL run.
         """
-        if coords is not None:
-            self.name = "PythonXfoil Airfoil"
-            self.coords = coords
-        else:
+        if coords is None:
             raise ValueError("Must provide 'coords'")
+        self.coords = [(float(x), float(y)) for x, y in coords]
+        self.name = name if name is not None else "PythonXfoil Airfoil"
+        self.executable = executable
+        self.timeout = timeout
 
-        if name is not None:
-            self.name = name
-
-
-
-
+        self.Re = None
+        self.M = 0.0
+        self.alpha = None
+        self.alpha_start = None
+        self.alpha_end = None
+        self.alpha_step = None
 
     def set_analysis_params(self, Re, alpha_start, M=None, alpha_end=None, alpha_step=None):
         """
-        Set parameters for our simulation.
+        Set parameters for the simulation.
 
-        :param Re: Reynolds number for the simulation.
-        :param alpha_start: Starting angle of attack for the simulation. For single-AOA simulations, this is the only AOA.
-        :param M: Mach number for the simulation (Optional).
-        :param alpha_end: Ending angle of attack for the simulation (Optional).
+        Pass scalars for a single analysis. Pass equal-length lists for
+        ``Re``, ``alpha_start`` and ``M`` to set up several analyses for
+        ``run_multithreaded_analysis``.
 
+        :param Re: Reynolds number.
+        :param alpha_start: Starting angle of attack (deg). For single-AoA runs this is the only AoA.
+        :param M: Mach number (optional, default 0).
+        :param alpha_end: Ending angle of attack (optional, needs alpha_step).
+        :param alpha_step: Angle of attack increment (optional, needs alpha_end).
         """
-        if isinstance(Re, list) and isinstance(alpha_start, list) and isinstance(M, list):
-            self.Re_list = Re
-            self.alpha_start_list = alpha_start
-            self.M_list = M
-            self.alpha_end = alpha_end
-            self.alpha_step = alpha_step
-        else:
-            self.Re = Re
-            self.alpha_start = alpha_start
-            self.M = M if M is not None else 0.0
-            self.alpha_end = alpha_end
-            self.alpha_step = alpha_step
+        if (alpha_end is None) != (alpha_step is None):
+            raise ValueError("For multiple AoAs, both alpha_end and alpha_step must be provided. "
+                             "For a single AoA, omit both alpha_end and alpha_step.")
 
-            if alpha_end is None and alpha_step is None:
-                # Single AOA simulation
-                self.alpha = [alpha_start]
-            elif alpha_end is not None and alpha_step is not None:
-                # Multi-angle simulation (generate a list from alpha_start to alpha_end)
-                # Make sure we always move in the correct direction (up or down).
-                num_steps = int(abs(alpha_end - alpha_start) / alpha_step) + 1
-                if alpha_end > alpha_start:
-                    self.alpha = [alpha_start + i * alpha_step for i in range(num_steps)]
-                else:
-                    self.alpha = [alpha_start - i * alpha_step for i in range(num_steps)]
-            else:
-                # If alpha_end or alpha_step is given without the other, it's ambiguous
-                raise ValueError("For multiple AoAs, both alpha_end and alpha_step must be provided. For a single AoA, omit both alpha_end and alpha_step.")
+        if isinstance(Re, (list, tuple)):
+            n = len(Re)
+            if not isinstance(alpha_start, (list, tuple)):
+                alpha_start = [alpha_start] * n
+            if M is None:
+                M = [0.0] * n
+            elif not isinstance(M, (list, tuple)):
+                M = [M] * n
+            if not (len(alpha_start) == len(M) == n):
+                raise ValueError("Re, alpha_start and M lists must all be the same length.")
+            self.Re_list = list(Re)
+            self.alpha_start_list = list(alpha_start)
+            self.M_list = list(M)
+            self.alpha_end = alpha_end
+            self.alpha_step = alpha_step
+            return
+
+        self.Re = Re
+        self.alpha_start = alpha_start
+        self.M = M if M is not None else 0.0
+        self.alpha_end = alpha_end
+        self.alpha_step = alpha_step
+        self.alpha = self._alphas(alpha_start)
+
+    def _alphas(self, alpha_start):
+        if self.alpha_end is None:
+            return [alpha_start]
+        return _alpha_sequence(alpha_start, self.alpha_end, self.alpha_step)
 
     def run_analysis(self, iters: int = 100):
         """
-        Runs the XFOIL analysis with the airfoil and the current simulation parameters.
+        Run XFOIL with the current parameters.
 
-        :param airfoil: An Airfoil object containing name and coordinate data.
-        :param iters: Number of iterations to run the simulation for.
-        :return: A dictionary containing results (e.g., list of angles of attack, lift, drag, etc.)
+        :param iters: Maximum viscous iterations per operating point (XFOIL ITER).
+        :return: dict of lists: {"alpha": [...], "Cl": [...], "Cd": [...], "Cm": [...]}.
+                 Points that fail to converge are omitted by XFOIL.
         """
-
         if self.Re is None or self.alpha is None:
             raise AttributeError("Analysis parameters (Re, alpha) must be set before calling run_analysis.")
+        return _run_xfoil(self.name, self.coords, self.Re, self.M, self.alpha, iters,
+                          executable=self.executable, timeout=self.timeout)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            #1. Write airfoil coords to a file
-            airfoil_file = os.path.join(tmpdir,"airfoil.dat")
-            self._write_airfoil_file(airfoil_file)
-
-            #2. Create XFOIL input script
-            xfoil_input_file = os.path.join(tmpdir, "xfoil_input.in")
-            xfoil_output_file = os.path.join(tmpdir, "xfoil_output.txt")
-
-            self._write_xfoil_input_script(
-                airfoil_file = airfoil_file,
-                xfoil_input_file = xfoil_input_file,
-                output_file = xfoil_output_file)
-
-
-            #3. Run XFOIL in batch mode
-            xfoil_command = ["xfoil.exe" if os.name == "nt" else "xfoil", f"<{xfoil_input_file}"]
-            try:
-                completed_process = subprocess.run(
-                    xfoil_command,
-                    check = True,
-                    shell=True,
-                    stdout = subprocess.PIPE,
-                    stderr = subprocess.PIPE
-                )
-            except subprocess.CalledProcessError as e:
-                error_msg = e.stderr.decode("utf-8",errors="ignore")
-                raise RuntimeError(f"XFOIL execution failed: {error_msg}"
-                                   "Ensure that xfoil.exe is in the same directory as this script!")
-            results = self._parse_xfoil_output(xfoil_output_file)
-            return results
-
-
-    def _run_single_analysis(self, Re, alpha_start, M, iters):
-        self.set_analysis_params(Re, alpha_start, M, self.alpha_end, self.alpha_step)
-        return self.run_analysis(iters)
-    def run_multithreaded_analysis(self, iters=100):
-        if not hasattr(self, 'Re_list') or not hasattr(self, 'alpha_start_list') or not hasattr(self, 'M_list'):
-            raise AttributeError("Analysis parameters (Re, alpha_start, M) must be set as lists before calling run_multithreaded_analysis.")
-
-        results = []
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            futures = [executor.submit(self._run_single_analysis, Re, alpha_start, M, iters) for Re, alpha_start, M in zip(self.Re_list, self.alpha_start_list, self.M_list)]
-            for future in concurrent.futures.as_completed(futures):
-                results.append(future.result())
-        return results
-
-
-    def _write_airfoil_file(self, file_path: str):
+    def run_multithreaded_analysis(self, iters: int = 100, max_workers: int = None):
         """
-        Writes the airfoil geometry to a .dat file for XFOIL.
+        Run one XFOIL process per (Re, alpha_start, M) set concurrently.
+
+        :param iters: Maximum viscous iterations per operating point.
+        :param max_workers: Maximum number of parallel XFOIL processes
+                            (default: number of CPUs).
+        :return: list of result dicts, in the same order as the input lists.
+                 Each dict also carries the "Re" and "M" it was run at.
         """
-        with open(file_path, "w") as f:
-            f.write(f"{self.name}\n")
-            for (x, y) in self.coords:
-                f.write(f"{x:.6f} {y:.6f}\n")
+        if not hasattr(self, "Re_list"):
+            raise AttributeError("Analysis parameters (Re, alpha_start, M) must be set as lists "
+                                 "before calling run_multithreaded_analysis.")
+        if max_workers is None:
+            max_workers = os.cpu_count() or 1
 
-    def _write_xfoil_input_script(self, airfoil_file, xfoil_input_file, output_file):
-        """
-        Builds the XFOIL batch script to:
-          1. Load airfoil geometry
-          2. Set Reynolds, Mach, etc.
-          3. Run single or multiple AoA
-          4. Write results to the output file
-        """
+        jobs = list(zip(self.Re_list, self.alpha_start_list, self.M_list))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(_run_xfoil, self.name, self.coords, Re, M, self._alphas(a0), iters,
+                                self.executable, self.timeout)
+                for Re, a0, M in jobs
+            ]
+            results = [f.result() for f in futures]
 
-        commands = []
-
-        # Load airfoil
-        commands.append(f"LOAD {airfoil_file}")
-        commands.append("")   # accept default name from file or empty line
-
-        # Optional: Increase resolution of the paneling
-        commands.append("PPAR")
-        commands.append("N 200")  # e.g., set number of panels
-        commands.append("")       # exit PPAR menu
-        commands.append("")       # exit PPAR menu
-        # Enter OPER menu
-        commands.append("OPER")
-        commands.append(f"VISC {self.Re}")
-        commands.append(f"MACH {self.M:.4f}")
-
-        # Save analyses to memory
-        commands.append("PACC")
-        commands.append("")
-        commands.append("")
-
-
-        # Single angle or sweep
-        if len(self.alpha) == 1:
-            alpha_val = self.alpha[0]
-            commands.append(f"ALFA {alpha_val:.2f}")
-        else:
-            alpha_start = self.alpha[0]
-            alpha_end   = self.alpha[-1]
-            alpha_step  = self.alpha[1] - self.alpha[0]  # assume uniform step
-            commands.append(f"ASEQ {alpha_start} {alpha_end} {alpha_step}")
-
-        # Write out polar (PWRT)
-        commands.append(f"PWRT")
-        commands.append(self.name)
-        commands.append("Y") # yes to overwrite (if necessary)
-        commands.append("")  # blank line to finalize
-
-        # Quit
-        commands.append("QUIT")
-
-        # Write commands to the .in file
-        script_content = "\n".join(commands) + "\n"
-        with open(xfoil_input_file, "w") as f:
-            f.write(script_content)
-
-    def _parse_xfoil_output(self, output_file: str):
-        output_file = self.name
-        """
-        Parses the XFOIL output (polar data) from the specified file,
-        extracting alpha, Cl, Cd, and Cm into a dictionary.
-
-        :return: dict of lists, e.g. {
-                    "alpha": [...],
-                    "Cl": [...],
-                    "Cd": [...],
-                    "Cm": [...]
-                }
-        """
-        if not os.path.exists(output_file):
-            raise FileNotFoundError("XFOIL output file not found. The run may have failed.")
-
-        results = {
-            "alpha": [],
-            "Cl": [],
-            "Cd": [],
-            "Cm": []
-        }
-
-        with open(output_file, "r") as f:
-            in_data_section = False
-            for line in f:
-                # Detect header or data section
-                if "alpha" in line and "CL" in line:
-                    in_data_section = True
-                    continue
-                if in_data_section:
-                    tokens = line.split()
-                    if len(tokens) < 5:
-                        # Not enough columns or end of data
-                        continue
-                    try:
-                        alpha_val = float(tokens[0])
-                        cl_val    = float(tokens[1])
-                        cd_val    = float(tokens[2])
-                        cm_val    = float(tokens[4])  # skipping CDp at tokens[3]
-
-                        results["alpha"].append(alpha_val)
-                        results["Cl"].append(cl_val)
-                        results["Cd"].append(cd_val)
-                        results["Cm"].append(cm_val)
-                    except ValueError:
-                        # Some lines may not parse cleanly
-                        pass
-        os.remove(self.name)
+        for (Re, _, M), res in zip(jobs, results):
+            res["Re"] = Re
+            res["M"] = M
         return results
 
     def __repr__(self):
         return f"<Airfoil name='{self.name}' with {len(self.coords)} points>"
 
+
 class Utils:
+    @staticmethod
     def parse_coords(raw_text: str):
         """
-        Converts multiline text of coordinates into a list of (x, y) tuples.
+        Convert multiline coordinate text into a list of (x, y) tuples.
 
-        :param raw_text: A string where each line has two float values separated by space.
-        :return: A list of (float, float) tuples.
+        Lines that do not start with two numbers (e.g. the name line of a
+        .dat file) are skipped. Scientific notation is accepted.
 
         Example:
-            raw_data = \"\"\"1.0000     0.0013
-            0.9500     0.0114
-            ...
-            1.0000    -0.0013\"\"\"
-
-            coords = parse_coords(raw_data)
+            coords = Utils.parse_coords(open("naca2412.dat").read())
             # coords -> [(1.0, 0.0013), (0.95, 0.0114), ..., (1.0, -0.0013)]
-            """
-        # Split the text into lines
-        lines = raw_text.strip().splitlines()
-
-        # Parse each line into (x, y)
+        """
         coords = []
-        for line in lines:
-            if len(line) < 2:
-                # Definitely not two numbers, skip
-                lines = lines[1:]
-                continue
-            # Split by whitespace
+        for line in raw_text.strip().splitlines():
             parts = line.split()
-            if len(parts) >= 2 and not any(ch.isalpha() for ch in line):
-                x_str, y_str = parts[0], parts[1]
-                x_val, y_val = float(x_str), float(y_str)
-                coords.append((x_val, y_val))
-
+            if len(parts) < 2:
+                continue
+            try:
+                coords.append((float(parts[0]), float(parts[1])))
+            except ValueError:
+                continue
         return coords
