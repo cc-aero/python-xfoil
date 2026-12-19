@@ -1,5 +1,7 @@
 # PythonXfoil
 
+[![tests](https://github.com/cc-aero/python-xfoil/actions/workflows/tests.yml/badge.svg)](https://github.com/cc-aero/python-xfoil/actions/workflows/tests.yml)
+
 PythonXfoil is a Python module that provides an interface to natively and intuitively run concurrent aerodynamic analyses using XFOIL. It allows users to define airfoil geometries, set analysis parameters, and execute XFOIL simulations programmatically.
 Its focus is to provide an intuitive and easy-to-use alternative to similar modules.
 
@@ -18,7 +20,7 @@ Its focus is to provide an intuitive and easy-to-use alternative to similar modu
 
 ## Prerequisites
 
-- Python 3.8+
+- Python 3.10+
 - An XFOIL executable. PythonXfoil looks for it in this order:
   1. the `executable=` argument,
   2. the `XFOIL_EXECUTABLE` environment variable,
@@ -27,12 +29,21 @@ Its focus is to provide an intuitive and easy-to-use alternative to similar modu
 
 ## Installation
 
-Clone the repository and navigate to the project directory:
+Install straight from GitHub with pip:
+
+```sh
+pip install git+https://github.com/cc-aero/python-xfoil.git
+```
+
+Or clone the repository and install it in editable mode, for development:
 
 ```sh
 git clone https://github.com/cc-aero/python-xfoil.git
 cd python-xfoil
+pip install -e ".[test]"
 ```
+
+PythonXfoil has no Python dependencies. XFOIL itself must be installed separately (see Prerequisites).
 
 ## Usage
 
@@ -172,11 +183,13 @@ NACA 2412
 ## Running the tests
 
 ```sh
-pip install pytest
+pip install -e ".[test]"
 python -m pytest
 ```
 
-Tests that need a real XFOIL are skipped automatically when it is not installed.
+Tests that need a real XFOIL are skipped automatically when it is not installed. Set `REQUIRE_XFOIL=1` to make a missing XFOIL an error instead.
+
+GitHub Actions runs the unit tests on Linux, macOS and Windows (Python 3.10 and 3.13), and the full suite against a real XFOIL on Ubuntu. The Ubuntu XFOIL package needs the small helper in `tests/ci/nofpe.c` to stop it aborting on floating point exceptions (see Troubleshooting).
 
 ## License
 

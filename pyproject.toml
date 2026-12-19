@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pythonxfoil"
+dynamic = ["version"]
+description = "A thin, reliable Python interface for running XFOIL airfoil analyses"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "cc-aero" }]
+keywords = ["xfoil", "airfoil", "aerodynamics", "polar"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/cc-aero/python-xfoil"
+Issues = "https://github.com/cc-aero/python-xfoil/issues"
+
+[tool.setuptools]
+py-modules = ["pythonxfoil"]
+
+[tool.setuptools.dynamic]
+version = { attr = "pythonxfoil.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

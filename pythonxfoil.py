@@ -11,6 +11,8 @@ Typical use::
 Author: @cc-aero
 """
 
+__version__ = "0.2.0"
+
 import concurrent.futures
 import math
 import os
@@ -23,6 +25,7 @@ from numbers import Real
 from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
 __all__ = [
+    "__version__",
     "Airfoil",
     "Polar",
     "alpha_range",
@@ -528,41 +531,51 @@ def _unconverged(requested, achieved, tol):
 
 def _run_xfoil(exe, airfoil, script, timeout, label):
     """Run one XFOIL process in a fresh temp dir; return the polar columns."""
-    with tempfile.TemporaryDirectory(prefix="pythonxfoil_") as tmpdir:
+    tmpdir = tempfile.mkdtemp(prefix="pythonxfoil_")
+    try:
         if not airfoil.naca_designation:
             airfoil._write(os.path.join(tmpdir, _AIRFOIL_FILE))
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [exe],
-                input=script,
-                cwd=tmpdir,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                cwd=tmpdir,
                 text=True,
                 errors="replace",
-                timeout=timeout,
             )
-        except subprocess.TimeoutExpired as e:
-            out = e.output
-            if isinstance(out, bytes):
-                out = out.decode("utf-8", errors="replace")
-            raise XfoilTimeoutError(f"XFOIL did not finish within {timeout} s ({label}).", out) from None
         except OSError as e:
             raise XfoilError(f"Could not start XFOIL ({exe}): {e}") from e
+
+        try:
+            output, _ = proc.communicate(script, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                # Collect what XFOIL printed, but don't wait on a stuck pipe.
+                output, _ = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                output = None
+            raise XfoilTimeoutError(f"XFOIL did not finish within {timeout} s ({label}).",
+                                    output) from None
 
         polar_path = os.path.join(tmpdir, _POLAR_FILE)
         if not os.path.exists(polar_path):
             raise XfoilError(
                 f"XFOIL exited with code {proc.returncode} without writing a polar ({label})."
                 f"{_fpe_hint(proc.returncode)}",
-                proc.stdout,
+                output,
             )
         with open(polar_path) as f:
             columns = _parse_polar(f.read())
+    finally:
+        # ignore_errors: on Windows a killed process can briefly keep files open.
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
     if proc.returncode != 0 and not columns["alpha"]:
         raise XfoilError(f"XFOIL exited with code {proc.returncode} ({label})."
-                         f"{_fpe_hint(proc.returncode)}", proc.stdout)
+                         f"{_fpe_hint(proc.returncode)}", output)
     return columns
 
 
