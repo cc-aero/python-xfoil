@@ -1,39 +1,21 @@
 """
-Author: @cc-aero
-This script demonstrates the usage of the pythonxfoil module to:
-      1. Load airfoil coordinates from a .dat file (NACA 2412 in this example).
-      2. Parse the coordinates using Utils.parse_coords.
-      3. Create an Airfoil object with the parsed data.
-      4. Set analysis parameters (Re, Mach, alpha range).
-      5. Run an XFOIL analysis and print the resulting aerodynamic coefficients.
+Run an angle-of-attack sweep on an airfoil loaded from a coordinate file.
 
 Usage:
     python example.py
 
 Prerequisites:
-    - pythonxfoil must be installed or accessible in your Python environment.
-    - An example-airfoils/naca2412.dat file containing valid airfoil coordinates.
+    - XFOIL installed (on PATH, or set XFOIL_EXECUTABLE).
 """
 
+from pythonxfoil import Airfoil, alpha_range, analyze
 
-from pythonxfoil import Airfoil
-from pythonxfoil import Utils
+airfoil = Airfoil.from_file("example-airfoils/naca2412.dat")
 
+polar = analyze(airfoil, Re=50000, alpha=alpha_range(-1, 3, 0.1), M=0.0)
 
+for a, cl, cd, cm in zip(polar.alpha, polar.CL, polar.CD, polar.CM):
+    print(f"alpha={a:6.2f}  CL={cl:7.4f}  CD={cd:8.5f}  CM={cm:7.4f}")
 
-with open("example-airfoils/naca2412.dat") as airfoil_file:
-    coords = Utils.parse_coords(airfoil_file.read())
-
-airfoil = Airfoil(name="airfoil",coords=coords)
-
-airfoil.set_analysis_params(
-    Re=50000,
-    alpha_start=-1,
-    M = 0.0, # Incompressible flow
-    alpha_end=3,
-    alpha_step=0.1
-)
-
-results = airfoil.run_analysis()
-
-print(results)
+if polar.unconverged:
+    print("Did not converge at:", polar.unconverged)

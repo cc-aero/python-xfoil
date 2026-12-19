@@ -1,32 +1,22 @@
-# example_multithreaded.py
+"""
+Run several analyses in parallel, one XFOIL process each.
 
-from pythonxfoil import Airfoil
-from pythonxfoil import Utils
+Usage:
+    python example_multithreaded.py
+"""
 
-# Load airfoil coordinates from a .dat file
-with open("example-airfoils/naca2412.dat") as airfoil_file:
-    airfoil_data = airfoil_file.read()
+from pythonxfoil import Airfoil, analyze_many
 
-# Parse the coordinates
-coords = Utils.parse_coords(airfoil_data)
+airfoil = Airfoil.from_file("example-airfoils/naca2412.dat")
 
-# Create an Airfoil object
-airfoil = Airfoil(name="NACA 2412", coords=coords)
+cases = [
+    {"Re": 30000, "M": 0.5},
+    {"Re": 100000, "M": 0.3},
+    {"Re": 120000, "M": 0.1},
+]
 
-# Set analysis parameters with lists of values
-Re_list = [30000, 100000, 120000]
-alpha_start_list = [1, 1, 1]
-M_list = [0.5, 0.3, 0.1]
+# alpha applies to every case; results come back in the same order as cases.
+polars = analyze_many(airfoil, cases, alpha=[0, 2, 4])
 
-airfoil.set_analysis_params(
-    Re=Re_list,
-    alpha_start=alpha_start_list,
-    M=M_list,
-)
-
-# Run the multithreaded XFOIL analysis
-results = airfoil.run_multithreaded_analysis()
-
-# Print the results
-for result in results:
-    print(result)
+for polar in polars:
+    print(f"Re={polar.Re:g} M={polar.M}: CL={polar.CL} CD={polar.CD}")
