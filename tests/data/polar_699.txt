@@ -1,0 +1,15 @@
+ 
+       XFOIL         Version 6.99
+ 
+ Calculated polar for: NACA 2412
+ 
+ 1 1 Reynolds number fixed          Mach number fixed
+ 
+ xtrf =   1.000 (top)        1.000 (bottom)
+ Mach =   0.000     Re =     1.000 e 6     Ncrit =   9.000
+ 
+  alpha    CL        CD       CDp       CM     Top_Xtr  Bot_Xtr
+ ------ -------- --------- --------- -------- -------- --------
+  0.000   0.2442   0.00563   0.00118  -0.0545   0.6237   0.9971
+  2.000   0.4628   0.00614   0.00136  -0.0532   0.5279   1.0000
+  4.000   0.6814   0.00698   0.00176  -0.0516   0.3858   1.0000
