@@ -1,39 +1,24 @@
 """
-Author: @cc-aero
-This script demonstrates the usage of the pythonxfoil module to:
-      1. Load airfoil coordinates from a .dat file (NACA 2412 in this example).
-      2. Parse the coordinates using Utils.parse_coords.
-      3. Create an Airfoil object with the parsed data.
-      4. Set analysis parameters (Re, Mach, alpha range).
-      5. Run an XFOIL analysis and print the resulting aerodynamic coefficients.
+Analyse a NACA airfoil at target lift coefficients, with custom transition
+settings and compressibility.
 
 Usage:
     python example_multistep.py
 
 Prerequisites:
-    - pythonxfoil must be installed or accessible in your Python environment.
-    - An example-airfoils/naca2412.dat file containing valid airfoil coordinates.
+    - XFOIL installed (on PATH, or set XFOIL_EXECUTABLE).
 """
 
+from pythonxfoil import Airfoil, analyze
 
-from pythonxfoil import Airfoil
-from pythonxfoil import Utils
-
-
-
-with open("example-airfoils/naca2412.dat") as airfoil_file:
-    coords = Utils.parse_coords(airfoil_file.read())
-
-airfoil = Airfoil(name="airfoil",coords=coords)
-
-airfoil.set_analysis_params(
+polar = analyze(
+    Airfoil.naca("2412"),
     Re=80000,
-    alpha_start=0,
-    M = 0.4, # Compressible (Karman-Tsien corrected) flow
-    alpha_end=2,
-    alpha_step=0.05
+    cl=[0.2, 0.4, 0.6, 0.8],
+    M=0.4,              # Karman-Tsien compressibility correction
+    ncrit=7,            # a slightly turbulent free stream
+    xtr=(1.0, 1.0),     # free transition on both surfaces
 )
 
-results = airfoil.run_analysis()
-
-print(results)
+print(polar)
+print("Lift-to-drag:", [round(cl / cd, 1) for cl, cd in zip(polar.CL, polar.CD)])
