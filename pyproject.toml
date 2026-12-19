@@ -7,7 +7,7 @@ name = "pythonxfoil"
 dynamic = ["version"]
 description = "A thin, reliable Python interface for running XFOIL airfoil analyses"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { file = "LICENSE" }
 authors = [{ name = "cc-aero" }]
 keywords = ["xfoil", "airfoil", "aerodynamics", "polar"]

@@ -20,7 +20,7 @@ Its focus is to provide an intuitive and easy-to-use alternative to similar modu
 
 ## Prerequisites
 
-- Python 3.9+
+- Python 3.10+
 - An XFOIL executable. PythonXfoil looks for it in this order:
   1. the `executable=` argument,
   2. the `XFOIL_EXECUTABLE` environment variable,
@@ -189,7 +189,7 @@ python -m pytest
 
 Tests that need a real XFOIL are skipped automatically when it is not installed. Set `REQUIRE_XFOIL=1` to make a missing XFOIL an error instead.
 
-GitHub Actions runs the unit tests on Linux, macOS and Windows (Python 3.9 and 3.13), and the full suite against a real XFOIL on Ubuntu. The Ubuntu XFOIL package needs the small helper in `tests/ci/nofpe.c` to stop it aborting on floating point exceptions (see Troubleshooting).
+GitHub Actions runs the unit tests on Linux, macOS and Windows (Python 3.10 and 3.13), and the full suite against a real XFOIL on Ubuntu. The Ubuntu XFOIL package needs the small helper in `tests/ci/nofpe.c` to stop it aborting on floating point exceptions (see Troubleshooting).
 
 ## License
 
